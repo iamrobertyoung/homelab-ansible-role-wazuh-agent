@@ -85,6 +85,18 @@
     <location>/var/log/kern.log</location>
   </localfile>
 
+{% if wazuh_agent_trivy %}
+  <wodle name="command">
+    <disabled>no</disabled>
+    <tag>trivy</tag>
+    <command>/var/ossec/wodles/trivy/trivy_scan.sh {{ inventory_hostname }}</command>
+    <interval>3d</interval>
+    <run_on_start>yes</run_on_start>
+    <timeout>14400</timeout>
+    <ignore_output>no</ignore_output>
+  </wodle>
+
+{% endif %}
   <active-response>
     <disabled>no</disabled>
     <ca_store>etc/wpk_root.pem</ca_store>

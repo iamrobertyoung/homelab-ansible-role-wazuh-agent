@@ -4,5 +4,6 @@
   become: true
   vars:
     wazuh_agent_group: "testing"
+    wazuh_agent_trivy_enabled: true
   roles:
     - role: robertyoung.wazuh_agent
