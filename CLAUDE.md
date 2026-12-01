@@ -44,6 +44,10 @@ Standard Ansible role layout:
 - `files/` - Static files
 - `meta/main.yml` - Role metadata (exists)
 
+## Trivy Container Image Scanning
+
+`wazuh_agent_trivy_enabled` (`auto`, `true` or `false`) decides whether the role installs Trivy and jq, `files/trivy_scan.sh` as `/var/ossec/wodles/trivy/trivy_scan.sh`, and the `trivy` command wodle in `templates/ossec.conf.j2`; `auto` means `/usr/bin/docker` exists. Each stdout line of the script is the `{"trivy":{...}}` object that homelab-wazuh rules 100200 to 100204 parse, so keep its fields unchanged. The wodle forwards stderr as well as stdout, so the script sends errors to syslog. Molecule has no Docker engine: verify runs the script against stub `docker` and `trivy` commands and the fixture `molecule/default/files/trivy_report.json`.
+
 ## YAML Style
 
 Line length max 120, truthy values must be "true"/"false"/"yes"/"no", 1 space minimum after comments.

@@ -1,0 +1,29 @@
+{
+  "Results": [
+    {
+      "Target": "debian 13",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2026-0001",
+          "PkgName": "libfoo",
+          "InstalledVersion": "1.0",
+          "FixedVersion": "1.1",
+          "Severity": "CRITICAL",
+          "Title": "libfoo: \"quoted\", with commas, and\na newline",
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2026-0001"
+        },
+        {
+          "VulnerabilityID": "CVE-2026-0003",
+          "PkgName": "libbaz",
+          "InstalledVersion": "3.0",
+          "FixedVersion": "3.1",
+          "Severity": "HIGH"
+        }
+      ]
+    },
+    {
+      "Target": "app/requirements.txt",
+      "Class": "lang-pkgs"
+    }
+  ]
+}

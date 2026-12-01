@@ -57,3 +57,127 @@
           - ansible_facts.services['wazuh-agent.service'].status == 'enabled'
         fail_msg: "wazuh-agent service is not enabled"
         success_msg: "wazuh-agent service is enabled"
+
+    - name: Assert Trivy and jq are installed
+      ansible.builtin.assert:
+        that:
+          - "'trivy' in ansible_facts.packages"
+          - "'jq' in ansible_facts.packages"
+
+    - name: Check Trivy scan script
+      ansible.builtin.stat:
+        path: /var/ossec/wodles/trivy/trivy_scan.sh
+      register: trivy_script
+
+    - name: Assert Trivy scan script is root owned and not writable by wazuh
+      ansible.builtin.assert:
+        that:
+          - trivy_script.stat.exists
+          - trivy_script.stat.pw_name == 'root'
+          - trivy_script.stat.gr_name == 'wazuh'
+          - trivy_script.stat.mode == '0750'
+
+    - name: Assert ossec.conf contains the Trivy command wodle
+      ansible.builtin.assert:
+        that:
+          - "'<command>/var/ossec/wodles/trivy/trivy_scan.sh ' + inventory_hostname + '</command>' in ossec_conf_text"
+          - "'<interval>3d</interval>' in ossec_conf_text"
+      vars:
+        ossec_conf_text: "{{ ossec_content.content | b64decode }}"
+
+    - name: Test the agent configuration with the Trivy wodle
+      ansible.builtin.command: /var/ossec/bin/wazuh-modulesd -t
+      changed_when: false
+
+    # The wodle captures stderr together with stdout, so each run merges them as the wodle does.
+    - name: Run Trivy scan script without Docker
+      ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+      register: trivy_no_docker
+      changed_when: false
+
+    - name: Assert Trivy scan script prints nothing without Docker
+      ansible.builtin.assert:
+        that:
+          - trivy_no_docker.rc == 0
+          - trivy_no_docker.stdout == ''
+
+    - name: Create stub directory for docker and trivy
+      ansible.builtin.file:
+        path: /opt/trivy-stub
+        state: directory
+        mode: "0755"
+
+    - name: Copy Trivy report fixture
+      ansible.builtin.copy:
+        src: trivy_report.json
+        dest: /opt/trivy-stub/report.json
+        mode: "0644"
+
+    - name: Create docker stub listing running containers
+      ansible.builtin.copy:
+        dest: /opt/trivy-stub/docker
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          case "$1" in
+            info) exit 0 ;;
+            ps) [ -z "${STUB_PS_FAILS:-}" ] || exit 1; printf '%s\n' c1 c2 c3 c4 ;;
+            inspect)
+              printf '%s\n' 'sha256:aaa nginx:1' 'sha256:bbb broken:1' 'sha256:aaa nginx:latest' 'sha256:ccc redis:7'
+              ;;
+          esac
+
+    - name: Create trivy stub that scans image IDs and fails for one
+      ansible.builtin.copy:
+        dest: /opt/trivy-stub/trivy
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          for image; do :; done
+          case "$image" in
+            sha256:bbb) echo "sha256:bbb could not be scanned" >&2; exit 1 ;;
+            sha256:*) cat /opt/trivy-stub/report.json ;;
+            *) exit 1 ;;
+          esac
+
+    - name: Run Trivy scan script against the stubs
+      ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+      environment:
+        PATH: "/opt/trivy-stub:{{ ansible_facts.env.PATH }}"
+      register: trivy_scan
+      changed_when: false
+      failed_when: trivy_scan.rc != 1
+
+    - name: Assert Trivy scan output is one contract object per finding of each distinct image
+      ansible.builtin.assert:
+        that:
+          - trivy_scan.stdout_lines | length == 4
+          - findings | map(attribute='trivy.image') | unique | sort == ['nginx:1', 'redis:7']
+          - findings | map(attribute='trivy.vulnerability_id') | unique | sort == ['CVE-2026-0001', 'CVE-2026-0003']
+          - findings | map(attribute='trivy.host') | unique == ['molecule-host']
+          - findings | map(attribute='trivy.source') | unique == ['host']
+          - 'findings[0].trivy.title == "libfoo: \"quoted\", with commas, and\na newline"'
+          - findings[1].trivy.title == ''
+          - findings[0].trivy | list | sort == contract_keys | sort
+      vars:
+        findings: "{{ trivy_scan.stdout_lines | map('from_json') | list }}"
+        contract_keys:
+          - source
+          - host
+          - image
+          - vulnerability_id
+          - pkg_name
+          - installed_version
+          - fixed_version
+          - severity
+          - title
+          - primary_url
+
+    - name: Run Trivy scan script when listing containers fails
+      ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+      environment:
+        PATH: "/opt/trivy-stub:{{ ansible_facts.env.PATH }}"
+        STUB_PS_FAILS: "1"
+      register: trivy_listing_failed
+      changed_when: false
+      failed_when: trivy_listing_failed.rc != 1 or trivy_listing_failed.stdout != ''

@@ -61,6 +61,58 @@
           {{ 'succeeded' if agent_auth_result.rc == 0 else 'failed: ' + agent_auth_result.stderr }}
       when: agent_auth_result is defined and agent_auth_result.rc is defined
 
+    - name: Check for the Docker CLI
+      ansible.builtin.stat:
+        path: /usr/bin/docker
+      register: wazuh_agent_docker_cli
+
+    - name: Decide whether to scan container images with Trivy
+      ansible.builtin.set_fact:
+        wazuh_agent_trivy: >-
+          {{ wazuh_agent_docker_cli.stat.exists if wazuh_agent_trivy_enabled == 'auto'
+          else wazuh_agent_trivy_enabled | bool }}
+
+    - name: Install Trivy and the scan script
+      when: wazuh_agent_trivy
+      block:
+        - name: Download Trivy GPG key
+          ansible.builtin.get_url:
+            url: https://aquasecurity.github.io/trivy-repo/deb/public.key
+            dest: /etc/apt/keyrings/trivy.asc
+            mode: "0644"
+
+        - name: Add Trivy repository
+          ansible.builtin.apt_repository:
+            repo: >-
+              deb [signed-by=/etc/apt/keyrings/trivy.asc]
+              https://aquasecurity.github.io/trivy-repo/deb generic main
+            state: present
+            filename: trivy
+            update_cache: true
+          register: wazuh_agent_trivy_repo
+
+        # Check mode never adds the repository, so on a host's first run with Trivy there is no trivy package to check
+        - name: Install Trivy and jq
+          ansible.builtin.apt:
+            name: "{{ ['jq'] if ansible_check_mode and wazuh_agent_trivy_repo is changed else ['trivy', 'jq'] }}"
+            state: present
+
+        - name: Create Trivy wodle directory
+          ansible.builtin.file:
+            path: /var/ossec/wodles/trivy
+            state: directory
+            owner: root
+            group: wazuh
+            mode: "0750"
+
+        - name: Install Trivy scan script
+          ansible.builtin.copy:
+            src: trivy_scan.sh
+            dest: /var/ossec/wodles/trivy/trivy_scan.sh
+            owner: root
+            group: wazuh
+            mode: "0750"
+
     - name: Deploy Wazuh agent configuration
       ansible.builtin.template:
         src: ossec.conf.j2

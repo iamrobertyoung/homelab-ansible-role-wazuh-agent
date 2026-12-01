@@ -22,6 +22,7 @@ Ansible role for installing and configuring the Wazuh agent on Debian/Ubuntu sys
 | `wazuh_registration_password` | `""` | Registration password (if manager requires it) |
 | `wazuh_repo_key_url` | `https://packages.wazuh.com/key/GPG-KEY-WAZUH` | Wazuh GPG key URL |
 | `wazuh_repo_url` | `https://packages.wazuh.com/4.x/apt/` | Wazuh APT repository URL |
+| `wazuh_agent_trivy_enabled` | `auto` | Trivy container image scanning: `auto` turns it on where `/usr/bin/docker` exists, `true` or `false` forces it |
 
 ## Usage
 
@@ -65,6 +66,21 @@ ansible-galaxy install -r requirements.yml
 - Wazuh agent package
 - Agent configuration (`/var/ossec/etc/ossec.conf`)
 - Agent service enabled and started
+- On hosts with Trivy scanning enabled: Aqua Security's Trivy APT repository and key, the `trivy` and `jq` packages, the scan script `/var/ossec/wodles/trivy/trivy_scan.sh` and a command wodle in `ossec.conf`
+
+## Container image scanning
+
+Where Trivy scanning is enabled, the agent's own `ossec.conf` runs `/var/ossec/wodles/trivy/trivy_scan.sh <inventory host name>` on start and every 3 days, with a 4 hour timeout. Remote commands stay off, because the wodle is in the agent's local configuration rather than the manager's centralised `agent.conf`.
+
+The script scans the image of each running container by its image ID (from `docker ps` and `docker inspect`, deduplicated) with `trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed`, allowing each image 15 minutes, and prints one JSON line per Critical or High finding that has a fixed version:
+
+```json
+{"trivy":{"source":"host","host":"<inventory host name>","image":"<image>","vulnerability_id":"CVE-...","pkg_name":"...","installed_version":"...","fixed_version":"...","severity":"CRITICAL","title":"...","primary_url":"..."}}
+```
+
+The Wazuh manager decodes these lines with its built-in JSON decoder and alerts on them with the `trivy` rules in homelab-wazuh. Nothing else may be printed to stdout or stderr, since the wodle forwards both, so the script logs errors to syslog with the tag `trivy-scan` and exits 1 when any image failed to scan, which the agent records in `/var/ossec/logs/ossec.log`. If listing the running containers fails it logs that and exits 1. Without the docker CLI or a reachable daemon it prints nothing and exits 0. Trivy keeps its vulnerability databases in `/var/cache/trivy`: the vulnerability database alone is about 1.7 GB on disk, and Trivy adds its Java database there too when an image contains Java archives.
+
+Turning scanning off (`wazuh_agent_trivy_enabled: false`, or `auto` on a host without Docker) only removes the wodle from `ossec.conf`. The role leaves the Trivy APT source `/etc/apt/sources.list.d/trivy.list` and its key `/etc/apt/keyrings/trivy.asc`, the `trivy` and `jq` packages, the script directory `/var/ossec/wodles/trivy` and the cache `/var/cache/trivy` on the host. To remove them, run `apt-get purge trivy` (and `jq` if nothing else on the host uses it), delete those four paths, then run `apt-get update`.
 
 ## License
 
