@@ -4,6 +4,14 @@
   become: true
   vars:
     wazuh_agent_group: "testing"
-    wazuh_agent_trivy_enabled: true
+  pre_tasks:
+    # A Podman-only host, so auto detection is what turns Trivy scanning on
+    - name: Create a podman CLI stand-in
+      ansible.builtin.copy:
+        dest: /usr/bin/podman
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          exit 1
   roles:
     - role: robertyoung.wazuh_agent
