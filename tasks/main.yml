@@ -108,6 +108,14 @@
             group: wazuh
             mode: "0750"
 
+        - name: Create Trivy temporary directory on disk
+          ansible.builtin.file:
+            path: /var/cache/trivy/tmp
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
         - name: Install Trivy scan script
           ansible.builtin.copy:
             src: trivy_scan.sh
