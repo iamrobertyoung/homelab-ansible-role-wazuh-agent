@@ -89,23 +89,39 @@
       ansible.builtin.command: /var/ossec/bin/wazuh-modulesd -t
       changed_when: false
 
+    - name: Remove the Podman socket a previous verify created
+      ansible.builtin.file:
+        path: /run/podman/podman.sock
+        state: absent
+
     # The wodle captures stderr together with stdout, so each run merges them as the wodle does.
-    - name: Run Trivy scan script without Docker
+    # Converge left a podman CLI on PATH but no socket, so this is a Podman host whose socket is not listening.
+    - name: Run Trivy scan script without Docker or the Podman socket
       ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
-      register: trivy_no_docker
+      register: trivy_no_runtime
       changed_when: false
 
-    - name: Assert Trivy scan script prints nothing without Docker
+    - name: Assert Trivy scan script prints nothing without Docker or the Podman socket
       ansible.builtin.assert:
         that:
-          - trivy_no_docker.rc == 0
-          - trivy_no_docker.stdout == ''
+          - trivy_no_runtime.rc == 0
+          - trivy_no_runtime.stdout == ''
 
-    - name: Create stub directory for docker and trivy
+    - name: Create stub directories for docker, podman and trivy
       ansible.builtin.file:
-        path: /opt/trivy-stub
+        path: "{{ item }}"
         state: directory
         mode: "0755"
+      loop:
+        - /opt/trivy-stub/bin
+        - /opt/trivy-stub/docker
+        - /opt/trivy-stub/podman
+        - /run/podman
+
+    - name: Create the Podman socket
+      ansible.builtin.command:
+        cmd: python3 -c "import socket; socket.socket(socket.AF_UNIX).bind('/run/podman/podman.sock')"
+        creates: /run/podman/podman.sock
 
     - name: Copy Trivy report fixture
       ansible.builtin.copy:
@@ -115,7 +131,7 @@
 
     - name: Create docker stub listing running containers
       ansible.builtin.copy:
-        dest: /opt/trivy-stub/docker
+        dest: /opt/trivy-stub/docker/docker
         mode: "0755"
         content: |
           #!/bin/sh
@@ -127,23 +143,58 @@
               ;;
           esac
 
-    - name: Create trivy stub that scans image IDs and fails for one
+    # Podman reports bare image IDs and fully qualified image names.
+    - name: Create podman stub listing running containers
       ansible.builtin.copy:
-        dest: /opt/trivy-stub/trivy
+        dest: /opt/trivy-stub/podman/podman
         mode: "0755"
         content: |
           #!/bin/sh
-          for image; do :; done
-          case "$image" in
-            sha256:bbb) echo "sha256:bbb could not be scanned" >&2; exit 1 ;;
-            sha256:*) cat /opt/trivy-stub/report.json ;;
+          [ "$1 $2" = "--url unix:///run/podman/podman.sock" ] || { echo "unexpected connection: $*" >&2; exit 1; }
+          shift 2
+          case "$1" in
+            ps) printf '%s\n' c1 c2 c3 c4 ;;
+            inspect)
+              printf '%s\n' 'aaa docker.io/library/nginx:1' 'bbb docker.io/library/broken:1' \
+                'aaa docker.io/library/nginx:latest' 'ccc docker.io/library/redis:7'
+              ;;
             *) exit 1 ;;
           esac
 
+    - name: Create trivy stub that checks the image source, scans image IDs and fails for one
+      ansible.builtin.copy:
+        dest: /opt/trivy-stub/bin/trivy
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          case "$*" in
+            "image ${STUB_IMAGE_SRC:?} --scanners "*) ;;
+            *) echo "unexpected arguments: $*" >&2; exit 1 ;;
+          esac
+          for image; do :; done
+          case "$image" in
+            sha256:bbb | bbb) echo "$image could not be scanned" >&2; exit 1 ;;
+            sha256:aaa | sha256:ccc | aaa | ccc) cat /opt/trivy-stub/report.json ;;
+            *) exit 1 ;;
+          esac
+
+    # The Docker run also has podman and its socket available, to show Docker takes precedence.
     - name: Run Trivy scan script against the stubs
       ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
       environment:
-        PATH: "/opt/trivy-stub:{{ ansible_facts.env.PATH }}"
+        PATH: "{{ item.path }}:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: "{{ item.image_src }}"
+      loop:
+        - runtime: docker
+          path: /opt/trivy-stub/docker:/opt/trivy-stub/podman
+          image_src: --image-src docker
+          images: ["nginx:1", "redis:7"]
+        - runtime: podman
+          path: /opt/trivy-stub/podman
+          image_src: --image-src podman --podman-host /run/podman/podman.sock
+          images: ["docker.io/library/nginx:1", "docker.io/library/redis:7"]
+      loop_control:
+        label: "{{ item.runtime }}"
       register: trivy_scan
       changed_when: false
       failed_when: trivy_scan.rc != 1
@@ -151,16 +202,19 @@
     - name: Assert Trivy scan output is one contract object per finding of each distinct image
       ansible.builtin.assert:
         that:
-          - trivy_scan.stdout_lines | length == 4
-          - findings | map(attribute='trivy.image') | unique | sort == ['nginx:1', 'redis:7']
+          - item.stdout_lines | length == 4
+          - findings | map(attribute='trivy.image') | unique | sort == item.item.images
           - findings | map(attribute='trivy.vulnerability_id') | unique | sort == ['CVE-2026-0001', 'CVE-2026-0003']
           - findings | map(attribute='trivy.host') | unique == ['molecule-host']
           - findings | map(attribute='trivy.source') | unique == ['host']
           - 'findings[0].trivy.title == "libfoo: \"quoted\", with commas, and\na newline"'
           - findings[1].trivy.title == ''
           - findings[0].trivy | list | sort == contract_keys | sort
+      loop: "{{ trivy_scan.results }}"
+      loop_control:
+        label: "{{ item.item.runtime }}"
       vars:
-        findings: "{{ trivy_scan.stdout_lines | map('from_json') | list }}"
+        findings: "{{ item.stdout_lines | map('from_json') | list }}"
         contract_keys:
           - source
           - host
@@ -176,7 +230,7 @@
     - name: Run Trivy scan script when listing containers fails
       ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
       environment:
-        PATH: "/opt/trivy-stub:{{ ansible_facts.env.PATH }}"
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
         STUB_PS_FAILS: "1"
       register: trivy_listing_failed
       changed_when: false

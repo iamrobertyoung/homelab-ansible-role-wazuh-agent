@@ -46,7 +46,7 @@ Standard Ansible role layout:
 
 ## Trivy Container Image Scanning
 
-`wazuh_agent_trivy_enabled` (`auto`, `true` or `false`) decides whether the role installs Trivy and jq, `files/trivy_scan.sh` as `/var/ossec/wodles/trivy/trivy_scan.sh`, and the `trivy` command wodle in `templates/ossec.conf.j2`; `auto` means `/usr/bin/docker` exists. Each stdout line of the script is the `{"trivy":{...}}` object that homelab-wazuh rules 100200 to 100204 parse, so keep its fields unchanged. The wodle forwards stderr as well as stdout, so the script sends errors to syslog. Molecule has no Docker engine: verify runs the script against stub `docker` and `trivy` commands and the fixture `molecule/default/files/trivy_report.json`.
+`wazuh_agent_trivy_enabled` (`auto`, `true` or `false`) decides whether the role installs Trivy and jq, `files/trivy_scan.sh` as `/var/ossec/wodles/trivy/trivy_scan.sh`, and the `trivy` command wodle in `templates/ossec.conf.j2`; `auto` means `/usr/bin/docker` or `/usr/bin/podman` exists. The script uses Docker when `docker info` works, otherwise rootful Podman when `/run/podman/podman.sock` exists, and otherwise exits 0 silently. Each stdout line of the script is the `{"trivy":{...}}` object that homelab-wazuh rules 100200 to 100204 parse, so keep its fields unchanged. The wodle forwards stderr as well as stdout, so the script sends errors to syslog. Molecule has no container engine: converge creates a `/usr/bin/podman` stand-in so `auto` is exercised, and verify runs the script against stub `docker`, `podman` and `trivy` commands, a bare Podman socket and the fixture `molecule/default/files/trivy_report.json`.
 
 ## YAML Style
 

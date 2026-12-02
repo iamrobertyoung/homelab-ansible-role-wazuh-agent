@@ -14,5 +14,5 @@ wazuh_registration_password: ""
 wazuh_repo_key_url: "https://packages.wazuh.com/key/GPG-KEY-WAZUH"
 wazuh_repo_url: "https://packages.wazuh.com/4.x/apt/"
 
-# Trivy container image scanning: "auto" enables it where /usr/bin/docker exists, true or false forces it
+# Trivy image scanning: "auto" enables it where /usr/bin/docker or /usr/bin/podman exists, true or false forces it
 wazuh_agent_trivy_enabled: auto

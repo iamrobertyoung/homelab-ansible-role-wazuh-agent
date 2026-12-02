@@ -61,16 +61,19 @@
           {{ 'succeeded' if agent_auth_result.rc == 0 else 'failed: ' + agent_auth_result.stderr }}
       when: agent_auth_result is defined and agent_auth_result.rc is defined
 
-    - name: Check for the Docker CLI
+    - name: Check for the Docker and Podman CLIs
       ansible.builtin.stat:
-        path: /usr/bin/docker
-      register: wazuh_agent_docker_cli
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/docker
+        - /usr/bin/podman
+      register: wazuh_agent_container_cli
 
     - name: Decide whether to scan container images with Trivy
       ansible.builtin.set_fact:
         wazuh_agent_trivy: >-
-          {{ wazuh_agent_docker_cli.stat.exists if wazuh_agent_trivy_enabled == 'auto'
-          else wazuh_agent_trivy_enabled | bool }}
+          {{ wazuh_agent_container_cli.results | selectattr('stat.exists') | list | length > 0
+          if wazuh_agent_trivy_enabled == 'auto' else wazuh_agent_trivy_enabled | bool }}
 
     - name: Install Trivy and the scan script
       when: wazuh_agent_trivy
