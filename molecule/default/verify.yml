@@ -94,6 +94,12 @@
         path: /run/podman/podman.sock
         state: absent
 
+    - name: Leave an export behind in the Trivy temporary directory
+      ansible.builtin.copy:
+        dest: /var/cache/trivy/tmp/stale-export
+        content: stale
+        mode: "0600"
+
     # The wodle captures stderr together with stdout, so each run merges them as the wodle does.
     # Converge left a podman CLI on PATH but no socket, so this is a Podman host whose socket is not listening.
     - name: Run Trivy scan script without Docker or the Podman socket
@@ -106,6 +112,16 @@
         that:
           - trivy_no_runtime.rc == 0
           - trivy_no_runtime.stdout == ''
+
+    - name: Check the export left behind
+      ansible.builtin.stat:
+        path: /var/cache/trivy/tmp/stale-export
+      register: trivy_stale_export
+
+    - name: Assert the script removes exports left behind even without a container engine
+      ansible.builtin.assert:
+        that:
+          - not trivy_stale_export.stat.exists
 
     - name: Create stub directories for docker, podman and trivy
       ansible.builtin.file:
@@ -161,7 +177,7 @@
             *) exit 1 ;;
           esac
 
-    - name: Create trivy stub that checks the image source, scans image IDs and fails for one
+    - name: Create trivy stub that checks the image source and temporary directory, scans image IDs and fails for one
       ansible.builtin.copy:
         dest: /opt/trivy-stub/bin/trivy
         mode: "0755"
@@ -171,12 +187,19 @@
             "image ${STUB_IMAGE_SRC:?} --scanners "*) ;;
             *) echo "unexpected arguments: $*" >&2; exit 1 ;;
           esac
+          [ "${TMPDIR:-}" = /var/cache/trivy/tmp ] || { echo "unexpected TMPDIR: ${TMPDIR:-}" >&2; exit 1; }
+          mktemp -d "$TMPDIR/trivy-XXXXXX" >/dev/null || exit 1
           for image; do :; done
           case "$image" in
             sha256:bbb | bbb) echo "$image could not be scanned" >&2; exit 1 ;;
             sha256:aaa | sha256:ccc | aaa | ccc) cat /opt/trivy-stub/report.json ;;
             *) exit 1 ;;
           esac
+
+    - name: Remove the Trivy temporary directory, as clearing the Trivy cache would
+      ansible.builtin.file:
+        path: /var/cache/trivy/tmp
+        state: absent
 
     # The Docker run also has podman and its socket available, to show Docker takes precedence.
     - name: Run Trivy scan script against the stubs
@@ -226,6 +249,52 @@
           - severity
           - title
           - primary_url
+
+    - name: Find files left in the Trivy temporary directory
+      ansible.builtin.find:
+        paths: /var/cache/trivy/tmp
+        file_type: any
+        hidden: true
+      register: trivy_tmp_leftovers
+
+    - name: Check Trivy temporary directory
+      ansible.builtin.stat:
+        path: /var/cache/trivy/tmp
+      register: trivy_tmp
+
+    - name: Assert Trivy temporary directory is root only and emptied when each run exits
+      ansible.builtin.assert:
+        that:
+          - trivy_tmp.stat.isdir
+          - trivy_tmp.stat.pw_name == 'root'
+          - trivy_tmp.stat.mode == '0700'
+          - trivy_tmp_leftovers.matched == 0
+
+    - name: Leave an export of another run in the Trivy temporary directory
+      ansible.builtin.copy:
+        dest: /var/cache/trivy/tmp/other-run-export
+        content: in use
+        mode: "0600"
+
+    - name: Run Trivy scan script while another run holds the lock
+      ansible.builtin.shell: >-
+        flock /var/ossec/wodles/trivy/trivy_scan.sh /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+      register: trivy_locked
+      changed_when: false
+      failed_when: trivy_locked.rc != 0 or trivy_locked.stdout != ''
+
+    - name: Check the other run's export
+      ansible.builtin.stat:
+        path: /var/cache/trivy/tmp/other-run-export
+      register: trivy_other_export
+
+    - name: Assert a run that finds the lock held leaves the other run's files alone
+      ansible.builtin.assert:
+        that:
+          - trivy_other_export.stat.exists
 
     - name: Run Trivy scan script when listing containers fails
       ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
