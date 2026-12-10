@@ -46,6 +46,35 @@ if ! containers=$("${runtime[@]}" ps -q | xargs -r "${runtime[@]}" inspect --for
   exit 1
 fi
 
+# Wazuh pushes this from the manager's agent group folder; the list itself lives in homelab-wazuh.
+accepted_risks=/var/ossec/etc/shared/trivy-accepted-risks.json
+# Trivy fails the whole image on an ignore entry it cannot parse, so every entry is checked here first.
+valid_risks='if length == 1 then .[0].vulnerabilities else false end
+  | if type == "array" and all(.[];
+      (.id | type) == "string" and (.statement | type) == "string"
+      and (.reason | IN("false-positive", "vendor-image", "no-fix"))
+      and (.images | type) == "array" and (.images | length) > 0 and all(.images[]; type == "string")
+      and (.expired_at | type) == "string"
+      and ((.expired_at + "T00:00:00Z") as $t | try (($t | fromdate | todate) == $t) catch false))
+    then . else false end'
+# The list is read from a file per image because the kernel caps a single argument at 128 KiB.
+accepted=$scratch/accepted-risks.json
+if [[ ! -e $accepted_risks ]]; then
+  echo '[]' >"$accepted"
+elif ! jq -sce "$valid_risks" "$accepted_risks" >"$accepted"; then
+  echo "$accepted_risks is unreadable or invalid, scanning without accepted risks" >&2
+  echo '[]' >"$accepted"
+fi
+
+# Trivy has no per-image ignores, so each image gets its own file. Trivy picks the parser by extension and JSON is YAML.
+# Trivy reads a quoted expired_at only as RFC 3339, so the date becomes midnight UTC.
+ignorefile=$scratch/accepted-risks.yaml
+image_risks='{vulnerabilities: [.[]
+  | select(any(.images[];
+      ("\\A" + (split("*") | map(gsub("(?<c>[.+?^$|()\\[\\]{}\\\\])"; "\\\(.c)")) | join(".*")) + "\\z") as $re
+      | $image | test($re)))
+  | {id, statement, expired_at: (.expired_at + "T00:00:00Z")}]}'
+
 filter='.Results[]?.Vulnerabilities[]?
   | {trivy: {
       source: "host",
@@ -60,14 +89,25 @@ filter='.Results[]?.Vulnerabilities[]?
       primary_url: (.PrimaryURL // "")
     }}'
 
+# One image ID can run under several names whose accepted risks differ. It is scanned once per distinct set and reported
+# under the first name with that set, so an entry for one name never hides a finding from a name it does not cover.
+declare -A scanned
 failed=0
 while read -r id image; do
-  if ! TMPDIR=$scratch trivy image "${image_src[@]}" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json \
-    --quiet --cache-dir /var/cache/trivy --timeout 60m "$id" </dev/null |
+  if ! risks=$(jq -c --arg image "$image" "$image_risks" "$accepted"); then
+    echo "matching accepted risks to $image ($id) failed" >&2
+    failed=1
+    continue
+  fi
+  [[ -z ${scanned["$id $risks"]:-} ]] || continue
+  scanned["$id $risks"]=1
+  if ! printf '%s\n' "$risks" >"$ignorefile" ||
+    ! TMPDIR=$scratch trivy image "${image_src[@]}" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json \
+      --quiet --cache-dir /var/cache/trivy --timeout 60m --ignorefile "$ignorefile" "$id" </dev/null |
     jq -c --arg host "$host" --arg image "$image" "$filter"; then
     echo "scan of $image ($id) failed" >&2
     failed=1
   fi
-done < <(awk 'NF && !seen[$1]++' <<<"$containers")
+done < <(awk 'NF && !seen[$0]++' <<<"$containers")
 
 exit "$failed"

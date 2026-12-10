@@ -89,10 +89,13 @@
       ansible.builtin.command: /var/ossec/bin/wazuh-modulesd -t
       changed_when: false
 
-    - name: Remove the Podman socket a previous verify created
+    - name: Remove the Podman socket and accepted-risk list a previous verify created
       ansible.builtin.file:
-        path: /run/podman/podman.sock
+        path: "{{ item }}"
         state: absent
+      loop:
+        - /run/podman/podman.sock
+        - /var/ossec/etc/shared/trivy-accepted-risks.json
 
     - name: Leave an export behind in the Trivy temporary directory
       ansible.builtin.copy:
@@ -132,6 +135,7 @@
         - /opt/trivy-stub/bin
         - /opt/trivy-stub/docker
         - /opt/trivy-stub/podman
+        - /opt/trivy-stub/ignorefiles
         - /run/podman
 
     - name: Create the Podman socket
@@ -177,7 +181,9 @@
             *) exit 1 ;;
           esac
 
-    - name: Create trivy stub that checks the image source and temporary directory, scans image IDs and fails for one
+    # The script empties its temporary directory on exit, so the stub keeps a copy of each image's ignore file. It drops
+    # the ignored IDs whatever their expired_at, which real Trivy applies, so the results do not depend on today's date.
+    - name: Create Trivy stub that checks scan arguments, records each ignore file and applies it
       ansible.builtin.copy:
         dest: /opt/trivy-stub/bin/trivy
         mode: "0755"
@@ -189,10 +195,19 @@
           esac
           [ "${TMPDIR:-}" = /var/cache/trivy/tmp ] || { echo "unexpected TMPDIR: ${TMPDIR:-}" >&2; exit 1; }
           mktemp -d "$TMPDIR/trivy-XXXXXX" >/dev/null || exit 1
-          for image; do :; done
+          ignorefile=
+          for image; do
+            [ "${previous:-}" != --ignorefile ] || ignorefile=$image
+            previous=$image
+          done
+          cp "${ignorefile:?no --ignorefile}" "/opt/trivy-stub/ignorefiles/$image" || exit 1
           case "$image" in
             sha256:bbb | bbb) echo "$image could not be scanned" >&2; exit 1 ;;
-            sha256:aaa | sha256:ccc | aaa | ccc) cat /opt/trivy-stub/report.json ;;
+            sha256:aaa | sha256:ccc | aaa | ccc)
+              jq --slurpfile ignore "$ignorefile" \
+                'del(.Results[].Vulnerabilities[]? | select(.VulnerabilityID | IN($ignore[0].vulnerabilities[].id)))' \
+                /opt/trivy-stub/report.json
+              ;;
             *) exit 1 ;;
           esac
 
@@ -250,6 +265,20 @@
           - title
           - primary_url
 
+    - name: Read the ignore files passed to Trivy without an accepted-risk list
+      ansible.builtin.slurp:
+        src: /opt/trivy-stub/ignorefiles/{{ item }}
+      loop: [sha256:aaa, sha256:ccc, aaa, ccc]
+      register: trivy_no_list_ignorefiles
+
+    - name: Assert Trivy is given an empty ignore file without an accepted-risk list
+      ansible.builtin.assert:
+        that:
+          - "item.content | b64decode | from_json == {'vulnerabilities': []}"
+      loop: "{{ trivy_no_list_ignorefiles.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
     - name: Find files left in the Trivy temporary directory
       ansible.builtin.find:
         paths: /var/cache/trivy/tmp
@@ -304,3 +333,118 @@
       register: trivy_listing_failed
       changed_when: false
       failed_when: trivy_listing_failed.rc != 1 or trivy_listing_failed.stdout != ''
+
+    # The dotted, unanchored and Podman-qualified globs check that globs are escaped and anchored.
+    - name: Write an accepted-risk list as Wazuh would push it
+      ansible.builtin.copy:
+        dest: /var/ossec/etc/shared/trivy-accepted-risks.json
+        mode: "0640"
+        content: |
+          {"vulnerabilities": [
+            {"id": "CVE-2026-0001", "images": ["nginx:*"], "reason": "vendor-image",
+             "statement": "Fixed upstream in the next nginx image", "expired_at": "2027-03-01"},
+            {"id": "CVE-2026-0003", "images": ["redis:*"], "reason": "no-fix",
+             "statement": "Redis does not load libbaz", "expired_at": "2026-01-01"},
+            {"id": "CVE-2026-0003", "images": ["nginx.1", "ginx:1", "nginx:", "docker.io/*"],
+             "reason": "false-positive", "statement": "Matches no image scanned here", "expired_at": "2027-03-01"}
+          ]}
+
+    - name: Run Trivy scan script with the accepted-risk list
+      ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+      register: trivy_with_list
+      changed_when: false
+      failed_when: trivy_with_list.rc != 1 or trivy_with_list.stdout_lines | length != 2
+
+    - name: Read the ignore files passed to Trivy with the accepted-risk list
+      ansible.builtin.slurp:
+        src: /opt/trivy-stub/ignorefiles/{{ item }}
+      loop: [sha256:aaa, sha256:ccc]
+      register: trivy_list_ignorefiles
+
+    - name: Assert each image's ignore file holds only the entries whose globs match that image
+      ansible.builtin.assert:
+        that:
+          - "trivy_list_ignorefiles.results[0].content | b64decode | from_json == {'vulnerabilities': [nginx_ignore]}"
+          - "trivy_list_ignorefiles.results[1].content | b64decode | from_json == {'vulnerabilities': [redis_ignore]}"
+      vars:
+        nginx_ignore:
+          id: CVE-2026-0001
+          statement: Fixed upstream in the next nginx image
+          expired_at: "2027-03-01T00:00:00Z"
+        redis_ignore:
+          id: CVE-2026-0003
+          statement: Redis does not load libbaz
+          expired_at: "2026-01-01T00:00:00Z"
+
+    # nginx:1 and nginx:latest both run sha256:aaa.
+    - name: Run Trivy scan script with an accepted risk for one or every running name of an image
+      ansible.builtin.shell: |
+        set -o pipefail
+        printf '%s' "$RISKS" > /var/ossec/etc/shared/trivy-accepted-risks.json
+        /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1 | jq -r '.trivy | .image + " " + .vulnerability_id'
+      args:
+        executable: /bin/bash
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+        RISKS: "{{ {'vulnerabilities': [risk]} | to_json }}"
+      vars:
+        risk:
+          id: CVE-2026-0001
+          images: "{{ item.images }}"
+          reason: vendor-image
+          statement: Accepted for these names only
+          expired_at: "2027-03-01"
+      loop:
+        - images: ["nginx:1"]
+          findings:
+            - nginx:1 CVE-2026-0003
+            - nginx:latest CVE-2026-0001
+            - nginx:latest CVE-2026-0003
+            - redis:7 CVE-2026-0001
+            - redis:7 CVE-2026-0003
+        - images: ["nginx:1", "nginx:latest"]
+          findings:
+            - nginx:1 CVE-2026-0003
+            - redis:7 CVE-2026-0001
+            - redis:7 CVE-2026-0003
+      loop_control:
+        label: "{{ item.images }}"
+      register: trivy_per_name
+      changed_when: false
+      failed_when: trivy_per_name.rc != 1 or trivy_per_name.stdout_lines != item.findings
+
+    - name: Run Trivy scan script with an invalid accepted-risk list
+      ansible.builtin.shell: |
+        printf '%s' "$RISKS" > /var/ossec/etc/shared/trivy-accepted-risks.json
+        /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+        rc=$?
+        jq -ce . /opt/trivy-stub/ignorefiles/sha256:aaa >&2
+        exit "$rc"
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+        RISKS: "{{ item if item is string else {'vulnerabilities': [item]} | to_json }}"
+      vars:
+        valid_risk: {id: CVE-2026-0001, images: ["nginx:*"], reason: no-fix, statement: x, expired_at: "2027-03-01"}
+        valid_list: "{{ {'vulnerabilities': [valid_risk]} | to_json }}"
+      loop:
+        - not json
+        - "{{ valid_list }}\nnot json"
+        - "{{ valid_list }}\n{{ valid_list }}"
+        - "{{ valid_risk | combine({'expired_at': '2027-02-30'}) }}"
+        - "{{ valid_risk | combine({'reason': 'wont-fix'}) }}"
+        - "{{ valid_risk | dict2items | rejectattr('key', '==', 'reason') | items2dict }}"
+      register: trivy_invalid_list
+      changed_when: false
+      failed_when: >-
+        trivy_invalid_list.rc != 1 or trivy_invalid_list.stdout_lines | length != 4
+        or trivy_invalid_list.stderr != '{"vulnerabilities":[]}'
+
+    - name: Remove the accepted-risk list
+      ansible.builtin.file:
+        path: /var/ossec/etc/shared/trivy-accepted-risks.json
+        state: absent
