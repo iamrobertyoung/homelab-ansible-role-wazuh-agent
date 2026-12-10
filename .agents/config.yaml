@@ -1,0 +1,15 @@
+---
+apiVersion: agent-home/v1alpha1
+kind: AgentConfig
+spec:
+  dependabot:
+    pip: 'requirements\.txt'
+  review:
+    shared:
+      - one-way-doors/ansible-role.md
+    guides:
+      ansible-compose-host:
+        - roles/
+        - playbooks/
+        - inventories/
+        - requirements.yml
