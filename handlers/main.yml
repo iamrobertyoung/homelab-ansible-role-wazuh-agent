@@ -4,3 +4,9 @@
   ansible.builtin.systemd:
     name: wazuh-agent
     state: restarted
+
+- name: Load audit rules
+  become: true
+  ansible.builtin.command: augenrules --load
+  changed_when: true
+  when: wazuh_agent_auditd_start | bool

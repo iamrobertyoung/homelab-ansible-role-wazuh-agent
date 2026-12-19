@@ -58,6 +58,75 @@
         fail_msg: "wazuh-agent service is not enabled"
         success_msg: "wazuh-agent service is enabled"
 
+    - name: Assert auditd is installed and enabled
+      ansible.builtin.assert:
+        that:
+          - "'auditd' in ansible_facts.packages"
+          - ansible_facts.services['auditd.service'].status == 'enabled'
+
+    - name: Read the Wazuh audit rules
+      ansible.builtin.slurp:
+        src: /etc/audit/rules.d/wazuh.rules
+      register: wazuh_rules
+
+    - name: Assert the audit rules are non-fatal, exclude agent-auth first and record commands
+      ansible.builtin.assert:
+        that:
+          - "'-f 1' in wazuh_rules_lines"
+          - wazuh_rules_lines.index(agent_auth_never) < wazuh_rules_lines.index(execve_always)
+      vars:
+        wazuh_rules_lines: "{{ (wazuh_rules.content | b64decode).splitlines() }}"
+        agent_auth_never: -A never,exit -F arch=b64 -S execve -F exe=/var/ossec/bin/agent-auth
+        execve_always: -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
+
+    - name: Check /root/.ssh
+      ansible.builtin.stat:
+        path: /root/.ssh
+      register: root_ssh
+
+    - name: Assert /root/.ssh exists for its audit watch
+      ansible.builtin.assert:
+        that:
+          - root_ssh.stat.isdir
+          - root_ssh.stat.pw_name == 'root'
+          - root_ssh.stat.mode == '0700'
+
+    - name: Read auditd.conf
+      ansible.builtin.slurp:
+        src: /etc/audit/auditd.conf
+      register: auditd_conf
+
+    - name: Assert no auditd disk or failure action halts the host
+      ansible.builtin.assert:
+        that:
+          - auditd_conf.content | b64decode | regex_search(fatal_action, multiline=True, ignorecase=True) is none
+      vars:
+        fatal_action: '^\s*\w+_action\s*=\s*(halt|single)\s*$'
+
+    - name: Assert ossec.conf reads the audit log
+      ansible.builtin.assert:
+        that:
+          - "'<log_format>audit</log_format>' in ossec_conf_text"
+          - "'<location>/var/log/audit/audit.log</location>' in ossec_conf_text"
+      vars:
+        ossec_conf_text: "{{ ossec_content.content | b64decode }}"
+
+    - name: Test the agent configuration with the audit log
+      ansible.builtin.command: /var/ossec/bin/wazuh-logcollector -t
+      changed_when: false
+
+    - name: Assert ossec.conf leaves out the audit log when auditd is turned off
+      ansible.builtin.assert:
+        that:
+          - "'audit.log' not in lookup('ansible.builtin.template', ossec_conf_template, template_vars=off_vars)"
+      vars:
+        ossec_conf_template: "{{ playbook_dir }}/../../templates/ossec.conf.j2"
+        off_vars:
+          wazuh_agent_auditd_enabled: false
+          wazuh_agent_trivy: false
+          wazuh_manager_address: wazuh.example.com
+          wazuh_manager_port: 1514
+
     - name: Assert Trivy and jq are installed
       ansible.builtin.assert:
         that:
@@ -448,3 +517,26 @@
       ansible.builtin.file:
         path: /var/ossec/etc/shared/trivy-accepted-risks.json
         state: absent
+
+# Runs last because it leaves the host opted out: converge again before another verify
+- name: Verify the auditd opt-out
+  hosts: all
+  become: true
+  tasks:
+    - name: Run the role with auditd turned off
+      ansible.builtin.include_role:
+        name: robertyoung.wazuh_agent
+      vars:
+        wazuh_agent_group: testing
+        wazuh_agent_auditd_enabled: false
+        wazuh_agent_auditd_start: false
+
+    - name: Check the Wazuh audit rules
+      ansible.builtin.stat:
+        path: /etc/audit/rules.d/wazuh.rules
+      register: wazuh_rules_off
+
+    - name: Assert turning auditd off removes the Wazuh audit rules
+      ansible.builtin.assert:
+        that:
+          - not wazuh_rules_off.stat.exists

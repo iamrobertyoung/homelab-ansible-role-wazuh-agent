@@ -1,0 +1,8 @@
+# augenrules keeps the last -f of all rules.d files and this file sorts after the package's audit.rules; 2 would panic the host on an audit failure
+-f 1
+# agent-auth takes the registration password as -P; -A puts these first in the exit list, where the first match wins, so no execve rule from any rules.d file records it
+-A never,exit -F arch=b64 -S execve -F exe=/var/ossec/bin/agent-auth
+-A never,exit -F arch=b32 -S execve -F exe=/var/ossec/bin/agent-auth
+{% for rule in wazuh_agent_auditd_rules %}
+{{ rule }}
+{% endfor %}
