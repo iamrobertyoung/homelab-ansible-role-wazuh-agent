@@ -19,7 +19,7 @@ Ansible role for installing and configuring the Wazuh agent on Debian/Ubuntu sys
 | `wazuh_manager_port` | `1514` | Wazuh manager port |
 | `wazuh_agent_group` | `homelab` | Agent group for centralized configuration |
 | `wazuh_agent_name` | `{{ inventory_hostname }}` | Agent name to register with manager |
-| `wazuh_registration_password` | `""` | Registration password (if manager requires it) |
+| `wazuh_registration_password` | `""` | Registration password (if the manager requires one), kept out of Ansible output |
 | `wazuh_repo_key_url` | `https://packages.wazuh.com/key/GPG-KEY-WAZUH` | Wazuh GPG key URL |
 | `wazuh_repo_url` | `https://packages.wazuh.com/4.x/apt/` | Wazuh APT repository URL |
 | `wazuh_agent_trivy_enabled` | `auto` | Trivy container image scanning: `auto` turns it on where `/usr/bin/docker` or `/usr/bin/podman` exists, `true` or `false` forces it |

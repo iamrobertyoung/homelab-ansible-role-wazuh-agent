@@ -52,6 +52,10 @@ Standard Ansible role layout:
 
 README.md's System call auditing section describes the rules, keys and variables. In check mode on a host's first run the rules file, the stale-rules check and the service task are skipped, because the package is not installed and neither `/etc/audit/rules.d` nor the unit exists. The Molecule container has no kernel audit interface, so converge sets `wazuh_agent_auditd_start: false`, which skips starting auditd, the stale-rules check and the `Load audit rules` handler, so the rules are never loaded in CI; verify ends by running the role again with `wazuh_agent_auditd_enabled: false` to check the opt-out removes the rules file.
 
+## Agent registration
+
+`agent-auth` takes `wazuh_registration_password` as `-P`, so the registration task has `no_log: true` and the display task prints only its rc, stdout and stderr, never the registered `cmd`. verify runs `ansible-playbook -vvvv` on `converge.yml` from the controller with `molecule/default/vars/registration.yml`, a dummy password and the manager address `127.0.0.1`, passed as a file because `-vvvv` prints the command's own arguments, and asserts the password is in neither stdout nor stderr while the failure message is shown.
+
 ## YAML Style
 
 Line length max 120, truthy values must be "true"/"false"/"yes"/"no", 1 space minimum after comments.

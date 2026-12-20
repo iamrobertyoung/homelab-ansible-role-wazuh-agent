@@ -518,6 +518,33 @@
         path: /var/ossec/etc/shared/trivy-accepted-risks.json
         state: absent
 
+# Loopback forces a local failure. A vars file keeps the password out of the arguments printed by -vvvv.
+- name: Verify the registration password stays out of Ansible output
+  hosts: all
+  vars_files:
+    - vars/registration.yml
+  tasks:
+    - name: Converge again with a registration password at -vvvv
+      ansible.builtin.command:
+        argv:
+          - ansible-playbook
+          - -vvvv
+          - --inventory={{ lookup('ansible.builtin.env', 'MOLECULE_INVENTORY_FILE') }}
+          - --limit={{ inventory_hostname }}
+          - --extra-vars=@{{ playbook_dir }}/vars/registration.yml
+          - "{{ playbook_dir }}/converge.yml"
+      delegate_to: localhost
+      register: converge_with_password
+      changed_when: false
+
+    - name: Assert the output shows why registration failed but never the password
+      ansible.builtin.assert:
+        that:
+          - "'Agent registration failed with return code' in converge_with_password.stdout"
+          - wazuh_registration_password not in converge_with_password.stdout
+          - wazuh_registration_password not in converge_with_password.stderr
+        quiet: true
+
 # Runs last because it leaves the host opted out: converge again before another verify
 - name: Verify the auditd opt-out
   hosts: all
