@@ -51,14 +51,18 @@
       register: agent_auth_result
       changed_when: agent_auth_result.rc == 0
       failed_when: false
+      # agent-auth takes the password as -P, which the result's cmd shows in verbose output
+      no_log: true
       when: not client_keys.stat.exists or client_keys.stat.size == 0
       notify: Restart wazuh-agent
 
+    # no_log leaves the password in the registered cmd, so show only what agent-auth printed, which never includes it
     - name: Display registration result
       ansible.builtin.debug:
         msg: >-
           Agent registration
-          {{ 'succeeded' if agent_auth_result.rc == 0 else 'failed: ' + agent_auth_result.stderr }}
+          {{ 'succeeded' if agent_auth_result.rc == 0 else 'failed with return code ' ~ agent_auth_result.rc
+          ~ ', stdout: ' ~ agent_auth_result.stdout ~ ', stderr: ' ~ agent_auth_result.stderr }}
       when: agent_auth_result is defined and agent_auth_result.rc is defined
 
     - name: Check for the Docker and Podman CLIs
