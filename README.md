@@ -23,6 +23,9 @@ Ansible role for installing and configuring the Wazuh agent on Debian/Ubuntu sys
 | `wazuh_repo_key_url` | `https://packages.wazuh.com/key/GPG-KEY-WAZUH` | Wazuh GPG key URL |
 | `wazuh_repo_url` | `https://packages.wazuh.com/4.x/apt/` | Wazuh APT repository URL |
 | `wazuh_agent_trivy_enabled` | `auto` | Trivy container image scanning: `auto` turns it on where `/usr/bin/docker` or `/usr/bin/podman` exists, `true` or `false` forces it |
+| `wazuh_agent_auditd_enabled` | `true` | Install auditd, its Wazuh rules and the `audit.log` localfile; `false` opts a host out and removes the role's rules file |
+| `wazuh_agent_auditd_rules` | see `defaults/main.yml` | Audit rules written to `/etc/audit/rules.d/wazuh.rules`; set it to replace the defaults |
+| `wazuh_agent_auditd_start` | `true` | Start auditd and load the rules; `false` only installs and enables it, without the package starting it, for a container without the kernel audit interface |
 
 ## Usage
 
@@ -66,7 +69,32 @@ ansible-galaxy install -r requirements.yml
 - Wazuh agent package
 - Agent configuration (`/var/ossec/etc/ossec.conf`)
 - Agent service enabled and started
+- Unless `wazuh_agent_auditd_enabled` is `false`: the `auditd` package, the rules file `/etc/audit/rules.d/wazuh.rules`, loaded with `augenrules --load`, `/root/.ssh` (mode `0700`) if it is missing and the rules watch it, auditd enabled and started, and an `audit` localfile for `/var/log/audit/audit.log` in `ossec.conf`
 - On hosts with Trivy scanning enabled: Aqua Security's Trivy APT repository and key, the `trivy` and `jq` packages, the scan script `/var/ossec/wodles/trivy/trivy_scan.sh`, its root-only temporary directory `/var/cache/trivy/tmp` and a command wodle in `ossec.conf`
+
+## System call auditing
+
+By default the role installs auditd and writes `/etc/audit/rules.d/wazuh.rules`, which `augenrules --load` merges with the package's own rules into `/etc/audit/audit.rules`, and the agent reads `/var/log/audit/audit.log` with `log_format` `audit`. Every rule carries one of the keys the Wazuh manager's stock CDB list `etc/lists/audit-keys` maps, so the manager's built-in audit rules alert on them with no manager change: `audit-wazuh-c` (command, rule 80792), `audit-wazuh-r` (read, 80783 to 80785), `audit-wazuh-w` (write, 80780 to 80782, with 80790 and 80791 for creates and deletes) and `audit-wazuh-a` (attribute change, 80786 to 80788). A watch carries one permission per rule, so each key matches what was done.
+
+The default rules are:
+
+- `execve` for both `arch=b64` and `arch=b32`, keyed `audit-wazuh-c`.
+- Reads of `/etc/shadow`, keyed `audit-wazuh-r`.
+- Writes and attribute changes to `/etc/shadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssh` (which holds `sshd_config`, `sshd_config.d` and the host keys) and `/root/.ssh` (which holds root's `authorized_keys`). A directory watch covers the files inside it only if the directory exists when the rules load, so the role creates `/root/.ssh` with mode `0700` when it is missing and leaves an existing one unchanged.
+
+Ahead of every rule, the file excludes the `execve` of `/var/ossec/bin/agent-auth` with `-A never,exit` rules, because the role passes the registration password to it as `-P` and an `execve` record keeps the command line. `-A` puts them at the head of the kernel's exit list, where the first matching rule decides, so no `execve` rule in any `rules.d` file records it.
+
+The `execve` and `/etc/shadow` read rules carry the filters `auid>=1000 -F auid!=unset` from Wazuh's documentation, which skip processes with no login session behind them: system services, containers started by Docker or Podman, which keeps the volume reasonable on container hosts, and anything run before a login sets its audit user ID. The filters also skip root's own login sessions (audit user ID 0) and root's cron jobs; commands a user runs with `sudo` keep that user's audit user ID and are recorded. The write and attribute watches have no filter, so they record every change whoever makes it.
+
+Set `wazuh_agent_auditd_rules` to replace the defaults; the `agent-auth` exclusion stays ahead of them. `auditctl -R` stops at the first rule it cannot load, so a bad rule leaves every later rule unloaded and fails the role's handler; Wazuh alerts only on the keys in `etc/lists/audit-keys` unless the manager's list gains more.
+
+The role leaves auditd's failure and disk actions non-fatal. The rules file sets failure mode `-f 1`, which logs an audit failure to the kernel log, and since `augenrules` keeps only the last `-f` it finds and `wazuh.rules` sorts after the package's `audit.rules`, that is the mode loaded. The role does not change `/etc/audit/auditd.conf`, whose Debian and Ubuntu defaults are `space_left_action = SYSLOG` and `SUSPEND` for `admin_space_left_action`, `disk_full_action` and `disk_error_action`, so a full or failing disk stops audit logging instead of halting the host.
+
+The role loads the rules whenever `/etc/audit/rules.d/wazuh.rules` changes, and also when `augenrules --check` reports that `rules.d` no longer matches `/etc/audit/audit.rules`, such as after a run that failed before its handler. That check compares files, so a rule the kernel refused to load is not detected until the file changes again.
+
+Turning it off (`wazuh_agent_auditd_enabled: false`) removes the localfile from `ossec.conf` and `/etc/audit/rules.d/wazuh.rules`, then reloads the remaining rules with `augenrules --load` when `wazuh_agent_auditd_start` is `true`. The role leaves the `auditd` package, the running service and any other rules on the host; run `apt-get purge auditd` if nothing else on the host uses it.
+
+After a release reaches a host, log in as a user with a user ID of 1000 or more, run a command and `sudo cat /etc/shadow > /dev/null`, then check the Wazuh dashboard for that agent's `Audit: Command` alerts (rule 80792) naming the command and `sudo`, and an `Audit: Watch - Read access: /etc/shadow` alert (rule 80784). `sudo ausearch -k audit-wazuh-c -i` on the host shows the raw events.
 
 ## Container image scanning
 

@@ -84,6 +84,13 @@
     <log_format>syslog</log_format>
     <location>/var/log/kern.log</location>
   </localfile>
+{% if wazuh_agent_auditd_enabled | bool %}
+
+  <localfile>
+    <log_format>audit</log_format>
+    <location>/var/log/audit/audit.log</location>
+  </localfile>
+{% endif %}
 
 {% if wazuh_agent_trivy %}
   <wodle name="command">

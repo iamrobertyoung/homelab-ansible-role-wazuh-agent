@@ -4,6 +4,8 @@
   become: true
   vars:
     wazuh_agent_group: "testing"
+    # The container has no kernel audit interface of its own, so auditd cannot start and augenrules cannot load
+    wazuh_agent_auditd_start: false
   pre_tasks:
     # A Podman-only host, so auto detection is what turns Trivy scanning on
     - name: Create a podman CLI stand-in
