@@ -6,7 +6,16 @@
     wazuh_agent_group: "testing"
     # The container has no kernel audit interface of its own, so auditd cannot start and augenrules cannot load
     wazuh_agent_auditd_start: false
+    # A test account stands in for the one Ansible logs in as, beside a name the host does not have
+    wazuh_agent_auditd_exclude_users:
+      - wazuh-ansible
+      - wazuh-no-such-user
   pre_tasks:
+    - name: Create the account Ansible would log in as
+      ansible.builtin.user:
+        name: wazuh-ansible
+        uid: 1500
+
     # A Podman-only host, so auto detection is what turns Trivy scanning on
     - name: Create a podman CLI stand-in
       ansible.builtin.copy:

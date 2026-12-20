@@ -24,6 +24,7 @@ Ansible role for installing and configuring the Wazuh agent on Debian/Ubuntu sys
 | `wazuh_repo_url` | `https://packages.wazuh.com/4.x/apt/` | Wazuh APT repository URL |
 | `wazuh_agent_trivy_enabled` | `auto` | Trivy container image scanning: `auto` turns it on where `/usr/bin/docker` or `/usr/bin/podman` exists, `true` or `false` forces it |
 | `wazuh_agent_auditd_enabled` | `true` | Install auditd, its Wazuh rules and the `audit.log` localfile; `false` opts a host out and removes the role's rules file |
+| `wazuh_agent_auditd_exclude_users` | `[ansible_user]` when it is defined, otherwise `[]` | Accounts whose commands the default `execve` rules do not record, rendered as their user IDs; `[]` records every account's commands, as v1.7.0 did |
 | `wazuh_agent_auditd_rules` | see `defaults/main.yml` | Audit rules written to `/etc/audit/rules.d/wazuh.rules`; set it to replace the defaults |
 | `wazuh_agent_auditd_start` | `true` | Start auditd and load the rules; `false` only installs and enables it, without the package starting it, for a container without the kernel audit interface |
 
@@ -78,13 +79,15 @@ By default the role installs auditd and writes `/etc/audit/rules.d/wazuh.rules`,
 
 The default rules are:
 
-- `execve` for both `arch=b64` and `arch=b32`, keyed `audit-wazuh-c`.
+- `execve` for both `arch=b64` and `arch=b32`, keyed `audit-wazuh-c`, except for the accounts in `wazuh_agent_auditd_exclude_users`.
 - Reads of `/etc/shadow`, keyed `audit-wazuh-r`.
 - Writes and attribute changes to `/etc/shadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssh` (which holds `sshd_config`, `sshd_config.d` and the host keys) and `/root/.ssh` (which holds root's `authorized_keys`). A directory watch covers the files inside it only if the directory exists when the rules load, so the role creates `/root/.ssh` with mode `0700` when it is missing and leaves an existing one unchanged.
 
 Ahead of every rule, the file excludes the `execve` of `/var/ossec/bin/agent-auth` with `-A never,exit` rules, because the role passes the registration password to it as `-P` and an `execve` record keeps the command line. `-A` puts them at the head of the kernel's exit list, where the first matching rule decides, so no `execve` rule in any `rules.d` file records it.
 
 The `execve` and `/etc/shadow` read rules carry the filters `auid>=1000 -F auid!=unset` from Wazuh's documentation, which skip processes with no login session behind them: system services, containers started by Docker or Podman, which keeps the volume reasonable on container hosts, and anything run before a login sets its audit user ID. The filters also skip root's own login sessions (audit user ID 0) and root's cron jobs; commands a user runs with `sudo` keep that user's audit user ID and are recorded. The write and attribute watches have no filter, so they record every change whoever makes it.
+
+The `execve` rules also skip the accounts listed in `wazuh_agent_auditd_exclude_users`, which defaults to the account Ansible connects as (`ansible_user`), because every task of a run, `become` ones included, keeps that login's audit user ID and would raise an `Audit: Command` alert (rule 80792) each. The role reads the host's accounts with `getent passwd` and adds `-F auid!=<user ID>` for each listed name to both `execve` rules only; it renders the number because `auditctl` resolves a name in an `auid` field when the rules load and rejects the rule if the name is unknown, which would stop every later rule loading. A name the host does not have, or does not list because account enumeration is off, and a null entry, are left out. `auditctl` accepts at most 63 fields in a rule, its key included, and each default `execve` rule already uses four, so the role fails before writing the rules when the listed accounts have more than 59 distinct user IDs, or when any rule in `wazuh_agent_auditd_rules` has more than 63 fields. The trade-off: commands run by an excluded account, whether by Ansible or by someone misusing that account's key, are no longer recorded, while its reads of `/etc/shadow` and every change to `/etc/shadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssh` and `/root/.ssh` still alert. Set the list to `[]` to record every account's commands, which renders the v1.7.0 rules exactly. When the login comes from `remote_user` or the SSH configuration rather than `ansible_user`, the default is empty, so set the list to that account by name. The exclusion is part of the default `execve` rules, so a replacement `wazuh_agent_auditd_rules` excludes no one unless its own rules carry `-F auid!=` fields.
 
 Set `wazuh_agent_auditd_rules` to replace the defaults; the `agent-auth` exclusion stays ahead of them. `auditctl -R` stops at the first rule it cannot load, so a bad rule leaves every later rule unloaded and fails the role's handler; Wazuh alerts only on the keys in `etc/lists/audit-keys` unless the manager's list gains more.
 
@@ -94,7 +97,7 @@ The role loads the rules whenever `/etc/audit/rules.d/wazuh.rules` changes, and 
 
 Turning it off (`wazuh_agent_auditd_enabled: false`) removes the localfile from `ossec.conf` and `/etc/audit/rules.d/wazuh.rules`, then reloads the remaining rules with `augenrules --load` when `wazuh_agent_auditd_start` is `true`. The role leaves the `auditd` package, the running service and any other rules on the host; run `apt-get purge auditd` if nothing else on the host uses it.
 
-After a release reaches a host, log in as a user with a user ID of 1000 or more, run a command and `sudo cat /etc/shadow > /dev/null`, then check the Wazuh dashboard for that agent's `Audit: Command` alerts (rule 80792) naming the command and `sudo`, and an `Audit: Watch - Read access: /etc/shadow` alert (rule 80784). `sudo ausearch -k audit-wazuh-c -i` on the host shows the raw events.
+After a release reaches a host, log in as a user with a user ID of 1000 or more who is not in `wazuh_agent_auditd_exclude_users`, run a command and `sudo cat /etc/shadow > /dev/null`, then check the Wazuh dashboard for that agent's `Audit: Command` alerts (rule 80792) naming the command and `sudo`, and an `Audit: Watch - Read access: /etc/shadow` alert (rule 80784). `sudo ausearch -k audit-wazuh-c -i` on the host shows the raw events.
 
 ## Container image scanning
 

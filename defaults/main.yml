@@ -20,9 +20,11 @@ wazuh_agent_trivy_enabled: auto
 # auditd: the keys are those the manager's etc/lists/audit-keys maps, so its stock audit rules alert on them.
 # The auid filters are Wazuh's documented ones: they skip daemons, containers, root's cron jobs and root's own logins.
 wazuh_agent_auditd_enabled: true
+# Accounts whose commands the execve rules skip, so each Ansible run raises no command alerts; [] records every account
+wazuh_agent_auditd_exclude_users: "{{ [ansible_user] if ansible_user is defined else [] }}"
 wazuh_agent_auditd_rules:
-  - -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
-  - -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
+  - "-a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset{{ wazuh_agent_auid_excludes }} -k audit-wazuh-c"
+  - "-a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset{{ wazuh_agent_auid_excludes }} -k audit-wazuh-c"
   - -a always,exit -F path=/etc/shadow -F perm=r -F auid>=1000 -F auid!=unset -k audit-wazuh-r
   - -w /etc/shadow -p w -k audit-wazuh-w
   - -w /etc/shadow -p a -k audit-wazuh-a
