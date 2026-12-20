@@ -131,6 +131,27 @@
     - name: Install and configure auditd
       when: wazuh_agent_auditd_enabled | bool
       block:
+        - name: Look up the accounts the execve audit rules skip
+          ansible.builtin.getent:
+            database: passwd
+
+        # Use UIDs because an unknown name stops auditctl from loading the remaining rules.
+        - name: Build the execve audit rules' auid exclusions
+          ansible.builtin.set_fact:
+            wazuh_agent_auid_excludes: >-
+              {{ ansible_facts.getent_passwd | dict2items | selectattr('key', 'in', wazuh_agent_auditd_exclude_users)
+              | map(attribute='value.1') | unique | map('regex_replace', '^', ' -F auid!=') | join }}
+
+        # auditctl rejects a rule's 64th field, its key included, and then loads none of the later rules
+        - name: Check every audit rule fits auditctl's field limit
+          ansible.builtin.assert:
+            that:
+              - wazuh_agent_auditd_exclude_users is not string
+              - >-
+                wazuh_agent_auditd_rules | map('regex_findall', ' -[FCk] ') | map('length')
+                | select('gt', 63) | list == []
+            fail_msg: wazuh_agent_auditd_exclude_users must be a list of at most 59 user IDs, a rule at most 63 fields
+
         # The package's postinst starts auditd, so a policy-rc.d exit code of 101 keeps it stopped when asked
         - name: Install auditd
           ansible.builtin.apt:

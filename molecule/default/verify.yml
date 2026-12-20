@@ -77,7 +77,19 @@
       vars:
         wazuh_rules_lines: "{{ (wazuh_rules.content | b64decode).splitlines() }}"
         agent_auth_never: -A never,exit -F arch=b64 -S execve -F exe=/var/ossec/bin/agent-auth
-        execve_always: -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
+        execve_always: -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -F auid!=1500 -k audit-wazuh-c
+
+    - name: Assert only the execve rules skip the excluded account
+      ansible.builtin.assert:
+        that:
+          - wazuh_rules_lines | select('search', 'auid!=1500') | list == execve_rules
+          - shadow_read in wazuh_rules_lines
+      vars:
+        wazuh_rules_lines: "{{ (wazuh_rules.content | b64decode).splitlines() }}"
+        execve_rules:
+          - -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -F auid!=1500 -k audit-wazuh-c
+          - -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -F auid!=1500 -k audit-wazuh-c
+        shadow_read: -a always,exit -F path=/etc/shadow -F perm=r -F auid>=1000 -F auid!=unset -k audit-wazuh-r
 
     - name: Check /root/.ssh
       ansible.builtin.stat:
@@ -544,6 +556,104 @@
           - wazuh_registration_password not in converge_with_password.stdout
           - wazuh_registration_password not in converge_with_password.stderr
         quiet: true
+
+- name: Verify the execve exclusions on a host upgraded from v1.7.0
+  hosts: all
+  become: true
+  tasks:
+    - name: Run the role with no excluded accounts
+      ansible.builtin.include_role:
+        name: robertyoung.wazuh_agent
+      vars:
+        wazuh_agent_group: testing
+        wazuh_agent_auditd_start: false
+        wazuh_agent_auditd_exclude_users: []
+
+    - name: Read the Wazuh audit rules with no excluded accounts
+      ansible.builtin.slurp:
+        src: /etc/audit/rules.d/wazuh.rules
+      register: wazuh_rules_none
+
+    - name: Assert no excluded accounts renders the v1.7.0 execve rules
+      ansible.builtin.assert:
+        that:
+          - (wazuh_rules_none.content | b64decode).splitlines() | select('search', 'audit-wazuh-c') | list
+            == execve_rules
+      vars:
+        execve_rules:
+          - -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
+          - -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -k audit-wazuh-c
+
+    # Stands in for the Load audit rules handler of a v1.7.0 run, which the container cannot run
+    - name: Merge the v1.7.0 rules into audit.rules
+      ansible.builtin.command: augenrules
+      changed_when: true
+
+    # A defined but null ansible_user puts a null in the list, which must exclude no one
+    - name: Run the role with a null entry and an excluded account
+      ansible.builtin.include_role:
+        name: robertyoung.wazuh_agent
+      vars:
+        wazuh_agent_group: testing
+        wazuh_agent_auditd_start: false
+        wazuh_agent_auditd_exclude_users:
+          - null
+          - wazuh-ansible
+
+    - name: Read the Wazuh audit rules with a null entry
+      ansible.builtin.slurp:
+        src: /etc/audit/rules.d/wazuh.rules
+      register: wazuh_rules_null
+
+    - name: Assert the execve rules skip only the excluded account
+      ansible.builtin.assert:
+        that:
+          - (wazuh_rules_null.content | b64decode).splitlines() | select('search', 'audit-wazuh-c') | list
+            == execve_rules
+      vars:
+        execve_rules:
+          - -a always,exit -F arch=b64 -S execve -F auid>=1000 -F auid!=unset -F auid!=1500 -k audit-wazuh-c
+          - -a always,exit -F arch=b32 -S execve -F auid>=1000 -F auid!=unset -F auid!=1500 -k audit-wazuh-c
+
+    - name: Run the role's stale rules check
+      ansible.builtin.command: augenrules --check
+      register: wazuh_rules_check
+      changed_when: false
+
+    - name: Assert the stale rules check reports the new exclusion
+      ansible.builtin.assert:
+        that:
+          - "'should be updated' in wazuh_rules_check.stdout"
+
+    - name: Create 60 accounts, one more than the execve rules fit
+      ansible.builtin.shell: for uid in $(seq 2000 2059); do useradd -M -u "$uid" "wazuh-limit-$uid"; done
+      changed_when: true
+
+    - name: Run the role with too many excluded accounts
+      block:
+        - name: Run the role excluding the 60 accounts
+          ansible.builtin.include_role:
+            name: robertyoung.wazuh_agent
+          vars:
+            wazuh_agent_group: testing
+            wazuh_agent_auditd_start: false
+            wazuh_agent_auditd_exclude_users: >-
+              {{ range(2000, 2060) | map('regex_replace', '^', 'wazuh-limit-') | list }}
+
+        - name: Fail because the role accepted too many excluded accounts
+          ansible.builtin.fail:
+            msg: The role rendered execve rules past auditctl's field limit
+      rescue:
+        - name: Read the Wazuh audit rules after the refused run
+          ansible.builtin.slurp:
+            src: /etc/audit/rules.d/wazuh.rules
+          register: wazuh_rules_refused
+
+        - name: Assert the role refused with its field limit message and left the rules unchanged
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.msg is search('at most 59 user IDs')
+              - wazuh_rules_refused.content == wazuh_rules_null.content
 
 # Runs last because it leaves the host opted out: converge again before another verify
 - name: Verify the auditd opt-out
