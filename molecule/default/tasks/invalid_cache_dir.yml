@@ -1,0 +1,26 @@
+---
+- name: Run the role with an invalid cache directory
+  block:
+    - name: Run the role
+      ansible.builtin.include_role:
+        name: robertyoung.wazuh_agent
+      vars:
+        wazuh_agent_group: testing
+        wazuh_agent_auditd_start: false
+        wazuh_agent_trivy_cache_dir: "{{ invalid_cache_dir }}"
+
+    - name: Fail because the role accepted the cache directory
+      ansible.builtin.fail:
+        msg: The role accepted {{ invalid_cache_dir | to_json }}
+  rescue:
+    - name: Check for directories the refused run could have created
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/trivy, /srv/shared, /srv/trivy]
+      register: dirs_created
+
+    - name: Assert the role refused before it created a directory
+      ansible.builtin.assert:
+        that:
+          - ansible_failed_result.msg is search('wazuh_agent_trivy_cache_dir must be')
+          - dirs_created.results | selectattr('stat.exists') | list == []

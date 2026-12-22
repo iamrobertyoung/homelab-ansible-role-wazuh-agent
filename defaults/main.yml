@@ -16,6 +16,8 @@ wazuh_repo_url: "https://packages.wazuh.com/4.x/apt/"
 
 # Trivy image scanning: "auto" enables it where /usr/bin/docker or /usr/bin/podman exists, true or false forces it
 wazuh_agent_trivy_enabled: auto
+# Each scan empties its tmp, so it must be a dedicated directory whose name starts with "trivy"
+wazuh_agent_trivy_cache_dir: /var/cache/trivy
 
 # auditd: the keys are those the manager's etc/lists/audit-keys maps, so its stock audit rules alert on them.
 # The auid filters are Wazuh's documented ones: they skip daemons, containers, root's cron jobs and root's own logins.

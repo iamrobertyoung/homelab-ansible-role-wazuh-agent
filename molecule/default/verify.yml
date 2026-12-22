@@ -274,7 +274,12 @@
             "image ${STUB_IMAGE_SRC:?} --scanners "*) ;;
             *) echo "unexpected arguments: $*" >&2; exit 1 ;;
           esac
-          [ "${TMPDIR:-}" = /var/cache/trivy/tmp ] || { echo "unexpected TMPDIR: ${TMPDIR:-}" >&2; exit 1; }
+          cache_dir=${STUB_CACHE_DIR:-/var/cache/trivy}
+          case "$*" in
+            *" --cache-dir $cache_dir --timeout "*) ;;
+            *) echo "unexpected cache directory: $*" >&2; exit 1 ;;
+          esac
+          [ "${TMPDIR:-}" = "$cache_dir/tmp" ] || { echo "unexpected TMPDIR: ${TMPDIR:-}" >&2; exit 1; }
           mktemp -d "$TMPDIR/trivy-XXXXXX" >/dev/null || exit 1
           ignorefile=
           for image; do
@@ -405,6 +410,101 @@
       ansible.builtin.assert:
         that:
           - trivy_other_export.stat.exists
+
+    - name: Create another cache directory holding a database and a stale export
+      ansible.builtin.shell: |
+        mkdir -p /srv/trivy-cache/db /srv/trivy-cache/tmp
+        touch /srv/trivy-cache/db/trivy.db /srv/trivy-cache/tmp/stale-export
+      changed_when: true
+
+    - name: Run Trivy scan script with another cache directory
+      ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host /srv/trivy-cache 2>&1
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+        STUB_CACHE_DIR: /srv/trivy-cache
+      register: trivy_other_dir
+      changed_when: false
+      failed_when: trivy_other_dir.rc != 1 or trivy_other_dir.stdout_lines | length != 4
+
+    - name: List both cache directories
+      ansible.builtin.command: find /srv/trivy-cache /var/cache/trivy/tmp -type f
+      register: trivy_cache_files
+      changed_when: false
+
+    - name: Assert the script empties only the tmp of the cache directory it is given
+      ansible.builtin.assert:
+        that:
+          - trivy_cache_files.stdout_lines | sort == kept
+      vars:
+        kept:
+          - /srv/trivy-cache/db/trivy.db
+          - /var/cache/trivy/tmp/other-run-export
+
+    - name: Run Trivy scan script with an invalid cache directory
+      ansible.builtin.command:
+        argv:
+          - /var/ossec/wodles/trivy/trivy_scan.sh
+          - molecule-host
+          - "{{ item }}"
+        chdir: /opt/trivy-stub
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+        STUB_CACHE_DIR: "{{ item }}"
+      loop: [trivy, /srv/../trivy, /srv/shared]
+      register: trivy_bad_dir
+      changed_when: false
+      failed_when: trivy_bad_dir.rc != 1 or trivy_bad_dir.stdout + trivy_bad_dir.stderr != ''
+
+    # The target's name starts with trivy, so only the link itself is a reason to refuse
+    - name: Create a cache directory that is a link and one whose tmp is a link
+      ansible.builtin.shell: |
+        umask 022
+        mkdir -p /srv/trivy-target/tmp /srv/trivy-linked-tmp
+        touch /srv/trivy-target/tmp/sentinel
+        ln -sfT /srv/trivy-target /srv/trivy-link
+        ln -sfT /srv/trivy-target/tmp /srv/trivy-linked-tmp/tmp
+      changed_when: true
+
+    - name: Run Trivy scan script with a linked cache directory
+      ansible.builtin.command:
+        argv:
+          - /var/ossec/wodles/trivy/trivy_scan.sh
+          - molecule-host
+          - "{{ item }}"
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+        STUB_CACHE_DIR: "{{ item }}"
+      loop: [/srv/trivy-link, /srv/trivy-linked-tmp]
+      register: trivy_link
+      changed_when: false
+      failed_when: trivy_link.rc != 1 or trivy_link.stdout + trivy_link.stderr != ''
+
+    - name: Check the file in the links' target
+      ansible.builtin.stat:
+        path: /srv/trivy-target/tmp/sentinel
+      register: trivy_link_sentinel
+
+    - name: Assert the refused runs left the links' target alone
+      ansible.builtin.assert:
+        that:
+          - trivy_link_sentinel.stat.exists
+
+    - name: Run Trivy scan script while the default cache directory is a link
+      ansible.builtin.shell: |
+        mv -T /var/cache/trivy /srv/default-cache && ln -s /srv/default-cache /var/cache/trivy || exit 2
+        /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
+        rc=$?
+        rm /var/cache/trivy && mv -T /srv/default-cache /var/cache/trivy || exit 2
+        exit "$rc"
+      environment:
+        PATH: "/opt/trivy-stub/docker:/opt/trivy-stub/bin:{{ ansible_facts.env.PATH }}"
+        STUB_IMAGE_SRC: --image-src docker
+      register: trivy_default_link
+      changed_when: false
+      failed_when: trivy_default_link.rc != 1 or trivy_default_link.stdout_lines | length != 4
 
     - name: Run Trivy scan script when listing containers fails
       ansible.builtin.shell: /var/ossec/wodles/trivy/trivy_scan.sh molecule-host 2>&1
@@ -556,6 +656,69 @@
           - wazuh_registration_password not in converge_with_password.stdout
           - wazuh_registration_password not in converge_with_password.stderr
         quiet: true
+
+- name: Verify the Trivy cache directory variable
+  hosts: all
+  become: true
+  tasks:
+    - name: Check the role refuses each invalid cache directory
+      ansible.builtin.include_tasks: tasks/invalid_cache_dir.yml
+      loop: [trivy, /srv/../trivy, /srv/shared, "/srv/trivy\n", /srv/trivy-link, /srv/trivy-linked-tmp]
+      loop_control:
+        loop_var: invalid_cache_dir
+
+    - name: Check the directory the refused links lead to
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/srv/trivy-target, /srv/trivy-target/tmp]
+      register: trivy_link_targets
+
+    - name: Assert the role left the mode of the links' target unchanged
+      ansible.builtin.assert:
+        that:
+          - trivy_link_targets.results | map(attribute='stat.mode') | unique == ['0755']
+
+    # Not root-only, as a mounted filesystem's root would be
+    - name: Create the other cache directory
+      ansible.builtin.file:
+        path: /srv/trivy-role
+        state: directory
+        mode: "0755"
+
+    - name: Run the role with another cache directory
+      ansible.builtin.include_role:
+        name: robertyoung.wazuh_agent
+      vars:
+        wazuh_agent_group: testing
+        wazuh_agent_auditd_start: false
+        wazuh_agent_trivy_cache_dir: /srv/trivy-role
+
+    - name: Read the ossec.conf rendered with another cache directory
+      ansible.builtin.slurp:
+        src: /var/ossec/etc/ossec.conf
+      register: ossec_other
+
+    # ossec_content is converge's ossec.conf, since the registration play has rendered one with another manager
+    - name: Assert only the wodle's argument differs from the default ossec.conf
+      ansible.builtin.assert:
+        that:
+          - (ossec_other.content | b64decode).count(command_end) == 1
+          - ossec_other.content | b64decode | replace(command_end, '</command>') == ossec_content.content | b64decode
+      vars:
+        command_end: " /srv/trivy-role</command>"
+
+    - name: Check the new and old cache directories
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/srv/trivy-role, /srv/trivy-role/tmp, /var/cache/trivy/tmp]
+      register: trivy_role_dirs
+
+    - name: Assert the new cache is root only and the old one is left in place
+      ansible.builtin.assert:
+        that:
+          - trivy_role_dirs.results[:2] | map(attribute='stat.mode') | unique == ['0700']
+          - trivy_role_dirs.results[:2] | map(attribute='stat.pw_name') | unique == ['root']
+          - trivy_role_dirs.results[2].stat.exists
 
 - name: Verify the execve exclusions on a host upgraded from v1.7.0
   hosts: all
