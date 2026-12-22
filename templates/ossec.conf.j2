@@ -96,7 +96,7 @@
   <wodle name="command">
     <disabled>no</disabled>
     <tag>trivy</tag>
-    <command>/var/ossec/wodles/trivy/trivy_scan.sh {{ inventory_hostname }}</command>
+    <command>/var/ossec/wodles/trivy/trivy_scan.sh {{ inventory_hostname }}{{ '' if wazuh_agent_trivy_cache_dir == '/var/cache/trivy' else ' ' ~ wazuh_agent_trivy_cache_dir }}</command>
     <interval>3d</interval>
     <run_on_start>yes</run_on_start>
     <timeout>14400</timeout>

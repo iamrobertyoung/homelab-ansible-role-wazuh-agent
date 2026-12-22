@@ -5,7 +5,17 @@ set -uo pipefail
 # The command wodle sends stderr to the manager along with stdout, so errors go to syslog instead.
 exec 2> >(exec logger -t trivy-scan >/dev/null 2>&1)
 
-host="${1:?usage: trivy_scan.sh <inventory host name>}"
+host="${1:?usage: trivy_scan.sh <inventory host name> [<Trivy cache directory>]}"
+cache_dir=${2-/var/cache/trivy}
+
+# $cache_dir/tmp is emptied below, so refuse what the role refuses, or a path or link could empty a shared directory.
+# Links in the default path are allowed because releases before the directory was configurable followed them.
+dedicated='^(/[A-Za-z0-9_][A-Za-z0-9._-]*)*/trivy[A-Za-z0-9._-]*$'
+if [[ ! $cache_dir =~ $dedicated ||
+  ($cache_dir != /var/cache/trivy && $(realpath -m -- "$cache_dir/tmp") != "$cache_dir/tmp") ]]; then
+  echo "refusing Trivy cache directory '$cache_dir'" >&2
+  exit 1
+fi
 
 # Overlapping runs share $scratch, so only one runs at a time. The lock is on this root-owned script, which sits outside
 # the tree being emptied, rather than in world-writable /run/lock where any local user could hold it.
@@ -16,7 +26,7 @@ if ! flock -n 9; then
 fi
 
 # Trivy writes each image export under $TMPDIR (Go's os.TempDir), and /tmp can be a tmpfs smaller than the image.
-scratch=/var/cache/trivy/tmp
+scratch=$cache_dir/tmp
 # A run the wodle timeout kills or a power cut interrupts leaves exports that on disk no longer go away on reboot,
 # so they are removed even when no container engine is usable.
 clean_scratch() { find "$scratch" -mindepth 1 -delete; }
@@ -103,7 +113,7 @@ while read -r id image; do
   scanned["$id $risks"]=1
   if ! printf '%s\n' "$risks" >"$ignorefile" ||
     ! TMPDIR=$scratch trivy image "${image_src[@]}" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json \
-      --quiet --cache-dir /var/cache/trivy --timeout 60m --ignorefile "$ignorefile" "$id" </dev/null |
+      --quiet --cache-dir "$cache_dir" --timeout 60m --ignorefile "$ignorefile" "$id" </dev/null |
     jq -c --arg host "$host" --arg image "$image" "$filter"; then
     echo "scan of $image ($id) failed" >&2
     failed=1

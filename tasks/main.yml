@@ -3,6 +3,13 @@
 - name: Install and configure Wazuh agent
   become: true
   block:
+    # The scan script refuses the same values
+    - name: Check the Trivy cache directory is a dedicated one
+      ansible.builtin.assert:
+        that:
+          - wazuh_agent_trivy_cache_dir is match('(/[A-Za-z0-9_][A-Za-z0-9._-]*)*/trivy[A-Za-z0-9._-]*\Z')
+        fail_msg: wazuh_agent_trivy_cache_dir must be a plain absolute path ending in a name starting with trivy
+
     - name: Install required packages
       ansible.builtin.apt:
         name:
@@ -112,13 +119,34 @@
             group: wazuh
             mode: "0750"
 
-        - name: Create Trivy temporary directory on disk
+        # The scan script refuses the same links. Hosts may already link the default directory, so it is not checked.
+        - name: Refuse symbolic links in a custom Trivy cache directory's path
+          when: wazuh_agent_trivy_cache_dir != '/var/cache/trivy'
+          block:
+            - name: Resolve the Trivy temporary directory's path
+              ansible.builtin.command:
+                argv: [realpath, -m, --, "{{ wazuh_agent_trivy_cache_dir }}/tmp"]
+              register: wazuh_agent_trivy_tmp
+              changed_when: false
+              check_mode: false
+
+            - name: Check the path contains no symbolic link
+              ansible.builtin.assert:
+                that:
+                  - wazuh_agent_trivy_tmp.stdout == wazuh_agent_trivy_cache_dir ~ '/tmp'
+                fail_msg: wazuh_agent_trivy_cache_dir must be a path without symbolic links, its tmp included
+
+        # The default directory itself is left as Trivy or an earlier release created it
+        - name: Create Trivy cache and temporary directories on disk
           ansible.builtin.file:
-            path: /var/cache/trivy/tmp
+            path: "{{ item }}"
             state: directory
             owner: root
             group: root
             mode: "0700"
+          loop: >-
+            {{ ([] if wazuh_agent_trivy_cache_dir == '/var/cache/trivy' else [wazuh_agent_trivy_cache_dir])
+            + [wazuh_agent_trivy_cache_dir ~ '/tmp'] }}
 
         - name: Install Trivy scan script
           ansible.builtin.copy:
